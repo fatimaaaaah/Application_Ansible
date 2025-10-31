@@ -1,0 +1,100 @@
+parameters {
+    booleanParam(name: 'APPLY_INFRA', defaultValue: false, description: 'Appliquer terraform apply ?')
+}
+
+pipeline {
+    agent any
+
+    environment {
+        PATH = "/usr/local/bin:$PATH"
+        AWS_DEFAULT_REGION = 'us-west-2'
+        ANSIBLE_HOST_KEY_CHECKING = 'False'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scmGit(
+                    branches: [[name: '*/main']],
+                    userRemoteConfigs: [[
+                        credentialsId: 'github-jenkins',
+                        url: 'https://github.com/mhdgeek/Appli-full.git'
+                    ]]
+                )
+            }
+        }
+
+        stage('Terraform Plan') {
+            steps {
+                withCredentials([
+                    usernamePassword(credentialsId: 'aws-credential',
+                                     usernameVariable: 'AWS_ACCESS_KEY_ID',
+                                     passwordVariable: 'AWS_SECRET_ACCESS_KEY'),
+                    string(credentialsId: 'aws-session-token', variable: 'AWS_SESSION_TOKEN')
+                ]) {
+                    dir('infra') {
+                        sh '''
+                            terraform init
+                            terraform plan -var-file=terraform.tfvars
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Terraform Apply') {
+            steps {
+                withCredentials([
+                    usernamePassword(credentialsId: 'aws-credential',
+                                     usernameVariable: 'AWS_ACCESS_KEY_ID',
+                                     passwordVariable: 'AWS_SECRET_ACCESS_KEY'),
+                    string(credentialsId: 'aws-session-token', variable: 'AWS_SESSION_TOKEN')
+                ]) {
+                    dir('infra') {
+                        sh '''
+                            terraform apply -auto-approve -var-file=terraform.tfvars
+                            terraform output -json app_servers | jq -r '.[]' > ../ansible/hosts.txt
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Generate Ansible Inventory') {
+            steps {
+                withCredentials([sshUserPrivateKey(credentialsId: 'ssh-key', keyFileVariable: 'SSH_KEY_FILE', usernameVariable: 'SSH_USER')]) {
+                    dir('ansible') {
+                        sh '''
+                          echo "[app]" > inventory.ini
+                          while read ip; do
+                              echo "${ip} ansible_user=${SSH_USER} ansible_ssh_private_key_file=${SSH_KEY_FILE} ansible_python_interpreter=/usr/bin/python3" >> inventory.ini
+                          done < hosts.txt
+                          cat inventory.ini
+                        '''
+                    }
+                }
+            }
+        }
+      stage('Configure Instances with Ansible') {
+    steps {
+        dir('ansible') {
+            // Injection de la clé SSH depuis Jenkins
+            withCredentials([sshUserPrivateKey(credentialsId: 'ssh-key', keyFileVariable: 'SSH_KEY_FILE', usernameVariable: 'SSH_USER')]) {
+                
+                // Génération dynamique de l'inventory
+                sh """
+                echo '[app]' > inventory.ini
+                for ip in \$(terraform output -json app_servers | jq -r '.[]'); do
+                    echo "\$ip ansible_user=\$SSH_USER ansible_ssh_private_key_file=\$SSH_KEY_FILE ansible_python_interpreter=/usr/bin/python3" >> inventory.ini
+                done
+                cat inventory.ini
+                """
+
+                // Exécution du playbook Ansible
+                sh "ansible-playbook -i inventory.ini playbook.yml --timeout=60"
+            }
+        }
+    }
+}
+    }
+}
